@@ -295,10 +295,14 @@ public:
         if constexpr (!kChunkPipeline) {
             return false;
         }
+        // AICore 软切分后 blockDim 按配额同比下降，内部 H/V_new 波次与 ping-pong
+        // slot 均由运行时 GetBlockNum() 派生；此处只保留不超过基线物理核数的上界，
+        // 使缩减后的核数仍走同一流水，而不是退回串行路径。
+        const uint32_t cores = AscendC::GetBlockNum();
         return isVariedLen == 0 && batch == 1 && vNumHead == HO_PIPELINE_VALUE_HEADS &&
                ValueDim() == HO_PIPELINE_VALUE_DIM &&
                (ChunkSize() == HO_PIPELINE_CHUNK_SIZE || ChunkSize() == 2 * HO_PIPELINE_CHUNK_SIZE) &&
-               AscendC::GetBlockNum() == HO_PIPELINE_CUBE_CORES;
+               cores > 0 && cores <= HO_PIPELINE_CUBE_CORES;
     }
 
     __aicore__ inline AscendC::LocalTensor<int32_t> GetPipelineSyncLocal()
