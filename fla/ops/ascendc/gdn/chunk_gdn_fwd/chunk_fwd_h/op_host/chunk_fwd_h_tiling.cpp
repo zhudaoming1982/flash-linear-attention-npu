@@ -182,7 +182,14 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     tilingCtx.storeFinalState = storeFinalState;
     tilingCtx.layout = layoutValue;
     tilingCtx.chunkSize = chunkSize;
-    tilingCtx.aicCoreNum = ascendcPlatform.GetCoreNumAic();
+    // A2 上本 kernel 以 KERNEL_TYPE_MIX_AIC_1_2 编译：一组 Cube 固定搭配两个 Vector
+    // 子核。AICore 软切分后 Cube/Vector 配额可不对称，可用 MIX 核组取二者较小值。
+    uint32_t aicCoreNum = ascendcPlatform.GetCoreNumAic();
+    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_2201) {
+        const uint32_t mixByVector = ascendcPlatform.GetCoreNumAiv() / 2;
+        aicCoreNum = aicCoreNum < mixByVector ? aicCoreNum : mixByVector;
+    }
+    tilingCtx.aicCoreNum = aicCoreNum;
     // gated 复用 eligible（与 kernel 谓词 FwdHGatedReusable 同条件）；仅 DAV_2201
     // ——其余芯片 kernel 无 gated 分支，置 eligible 反致 blockDim/workspace 偏差。
     tilingCtx.gatedEligible = useG &&

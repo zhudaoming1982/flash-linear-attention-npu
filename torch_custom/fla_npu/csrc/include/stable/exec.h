@@ -316,6 +316,149 @@ inline void check_async_failure() {
   throw std::runtime_error("fla_npu(stable): " + message);
 }
 
+// --- per-thread stream resource binding -------------------------------------
+//
+// A stream's Cube/Vector quota (torch_npu's stream limit, or a device limit) is
+// only visible to a thread that has bound that stream's resources.  The ACLNN
+// prepare call runs on the caller thread and the queued launch runs on
+// torch_npu's consumer thread; neither necessarily inherits the binding the
+// Python caller set.  This RAII scope binds the operator's own stream for the
+// duration of one call and restores the previous thread state on exit.
+//
+// Nesting is tracked per thread so an inner scope never unbinds an outer one:
+//   * first (outermost) scope on the thread: Use(stream), then Unuse(stream);
+//   * nested scope on the same stream: no ACL calls, only depth bookkeeping;
+//   * nested scope on a different stream: bind the inner stream, then re-bind
+//     the outer stream on exit instead of clearing it.
+// The destructor never throws.  When the loaded CANN lacks the entry points the
+// scope degrades to a no-op and says so once, so a caller is never told a quota
+// was applied when it was not.
+class StreamResourceScope {
+ public:
+  explicit StreamResourceScope(int64_t stream) : stream_(stream) {
+    Api& api = api_state();
+    if (!api.available) {
+      state_ = Kind::kUnavailable;
+      warn_unavailable_once();
+      return;
+    }
+    ThreadState& st = thread_state();
+    prev_depth_ = st.depth;
+    prev_stream_ = st.stream;
+    if (st.depth > 0) {
+      if (st.stream == stream) {
+        ++st.depth;
+        state_ = Kind::kNestedSame;
+        return;
+      }
+      if (api.use(reinterpret_cast<void*>(stream)) == 0) {
+        ++st.depth;
+        st.stream = stream;
+        state_ = Kind::kRebound;
+      } else {
+        state_ = Kind::kFailed;
+      }
+      return;
+    }
+    if (api.use(reinterpret_cast<void*>(stream)) == 0) {
+      st.depth = 1;
+      st.stream = stream;
+      state_ = Kind::kBound;
+    } else {
+      state_ = Kind::kFailed;
+    }
+  }
+
+  StreamResourceScope(const StreamResourceScope&) = delete;
+  StreamResourceScope& operator=(const StreamResourceScope&) = delete;
+
+  ~StreamResourceScope() {
+    Api& api = api_state();
+    if (!api.available) {
+      return;
+    }
+    ThreadState& st = thread_state();
+    switch (state_) {
+      case Kind::kBound:
+        // Ignore a failing unuse: the destructor cannot report it, and the
+        // async-failure channel is for launch status only.
+        api.unuse(reinterpret_cast<void*>(stream_));
+        st.depth = 0;
+        st.stream = -1;
+        break;
+      case Kind::kRebound:
+        if (api.use(reinterpret_cast<void*>(prev_stream_)) == 0) {
+          st.stream = prev_stream_;
+        }
+        st.depth = prev_depth_;
+        break;
+      case Kind::kNestedSame:
+        st.depth = prev_depth_;
+        break;
+      default:
+        break;
+    }
+  }
+
+  // True when this scope bound (or inherited) the requested stream's resources.
+  bool active() const {
+    return state_ == Kind::kBound || state_ == Kind::kRebound ||
+           state_ == Kind::kNestedSame;
+  }
+
+ private:
+  using UseFn = int (*)(void*);
+  using UnuseFn = int (*)(void*);
+
+  struct Api {
+    UseFn use = nullptr;
+    UnuseFn unuse = nullptr;
+    bool available = false;
+  };
+
+  struct ThreadState {
+    int depth = 0;
+    int64_t stream = -1;
+  };
+
+  enum class Kind { kUnavailable, kFailed, kBound, kRebound, kNestedSame };
+
+  static Api& api_state() {
+    static Api api = [] {
+      Api result;
+      auto& runtime = Runtime::instance();
+      result.use = reinterpret_cast<UseFn>(
+          runtime.acl_rt_symbol("aclrtUseStreamResInCurrentThread"));
+      result.unuse = reinterpret_cast<UnuseFn>(
+          runtime.acl_rt_symbol("aclrtUnuseStreamResInCurrentThread"));
+      result.available = result.use != nullptr && result.unuse != nullptr;
+      return result;
+    }();
+    return api;
+  }
+
+  static ThreadState& thread_state() {
+    static thread_local ThreadState state;
+    return state;
+  }
+
+  static void warn_unavailable_once() {
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      std::fprintf(stderr,
+                   "[fla_npu(stable)] aclrtUseStreamResInCurrentThread is "
+                   "unavailable; CANN stream resource quotas are not applied "
+                   "by this launcher\n");
+    }
+  }
+
+  int64_t stream_;
+  int prev_depth_{0};
+  int64_t prev_stream_{-1};
+  Kind state_{Kind::kUnavailable};
+};
+
 // The argument tuple the macro builds is a tuple of references to holders, so
 // it cannot be handed to the task queue as it stands: the queue runs the launch
 // after the calling full-expression is gone.  These turn it into a tuple of
@@ -388,6 +531,9 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
   // costs nothing per call.
   auto call = [state, launch, workspace_ptr, workspace_size, executor, api,
                stream]() -> int {
+    // The consumer thread does not inherit the caller's stream binding, so the
+    // launch binds this stream's resources itself for the duration of the call.
+    StreamResourceScope scope(stream);
     const int ret = launch(workspace_ptr, workspace_size, executor,
                            reinterpret_cast<void*>(stream));
     if (ret != 0) {
@@ -470,11 +616,17 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  const int get_ret =
-      detail::call_get_workspace(get_workspace, args,
-                                 std::make_index_sequence<
-                                     std::tuple_size<Elements>::value>{},
-                                 &workspace_size, &executor);
+  // Bind this stream's Cube/Vector quota for the prepare call only.  The launch
+  // is wrapped independently below: with TASK_QUEUE_ENABLE=0 the enqueue is
+  // synchronous, so a single outer scope would bind twice.
+  int get_ret = 0;
+  {
+    detail::StreamResourceScope scope(stream);
+    get_ret = detail::call_get_workspace(
+        get_workspace, args,
+        std::make_index_sequence<std::tuple_size<Elements>::value>{},
+        &workspace_size, &executor);
+  }
   if (get_ret != 0) {
     const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base +
@@ -521,8 +673,12 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
     return;
   }
 
-  const int launch_ret = launch(workspace_ptr, workspace_size, executor,
-                                reinterpret_cast<void*>(stream));
+  int launch_ret = 0;
+  {
+    detail::StreamResourceScope scope(stream);
+    launch_ret = launch(workspace_ptr, workspace_size, executor,
+                        reinterpret_cast<void*>(stream));
+  }
   if (launch_ret != 0) {
     const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base + " failed: " +

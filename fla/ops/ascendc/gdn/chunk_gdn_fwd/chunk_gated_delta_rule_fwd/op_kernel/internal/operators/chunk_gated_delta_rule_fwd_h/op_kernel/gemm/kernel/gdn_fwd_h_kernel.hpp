@@ -68,9 +68,7 @@ class GDNFwdHKernel {
 public:
 
     static constexpr uint32_t HO_PIPELINE_CHUNK_SIZE = 64;
-    static constexpr uint32_t HO_PIPELINE_VALUE_HEADS = 8;
     static constexpr uint32_t HO_PIPELINE_VALUE_DIM = 128;
-    static constexpr uint32_t HO_PIPELINE_CUBE_CORES = 24;
     static constexpr uint32_t HO_PIPELINE_EVENT_COUNT = 2;
     static constexpr uint32_t HO_PIPELINE_SYNC_UB_OFFSET = 188 * 1024;
     static constexpr uint64_t HO_PIPELINE_WORKSPACE_ALIGNMENT = 512;
@@ -188,14 +186,18 @@ public:
         if constexpr (!kChunkPipeline) {
             return false;
         }
-        // AICore 软切分后 blockDim 按配额同比下降，内部 H/V_new 波次与 ping-pong
-        // slot 均由运行时 GetBlockNum() 派生；此处只保留不超过基线物理核数的上界，
-        // 使缩减后的核数仍走同一流水，而不是退回串行路径。
+        // 与 arch22 融合入口一致的动态准入：生产者 H、有效 lane L=min(N, READY_BANKS)、
+        // 消费者 H*L，要求 C >= H + H*L；C 取实际启动规模，不写死固定核数/Hv。
         const uint32_t cores = AscendC::GetBlockNum();
-        return isVariedLen == 0 && batch == 1 && vNumHead == HO_PIPELINE_VALUE_HEADS &&
-               vHeadDim == HO_PIPELINE_VALUE_DIM &&
-               (chunkSize == HO_PIPELINE_CHUNK_SIZE || chunkSize == 2 * HO_PIPELINE_CHUNK_SIZE) &&
-               cores > 0 && cores <= HO_PIPELINE_CUBE_CORES;
+        if (isVariedLen != 0 || batch != 1 ||
+            vHeadDim != HO_PIPELINE_VALUE_DIM ||
+            !(chunkSize == HO_PIPELINE_CHUNK_SIZE || chunkSize == 2 * HO_PIPELINE_CHUNK_SIZE)) {
+            return false;
+        }
+        const uint32_t chunkNum = (seqlen + chunkSize - 1) / chunkSize;
+        const uint32_t lanes = chunkNum < GDN::GDN_HO_READY_BANKS ? chunkNum : GDN::GDN_HO_READY_BANKS;
+        const uint32_t producers = vNumHead;
+        return lanes > 0 && cores > producers && producers <= (cores - producers) / lanes;
     }
 
     __aicore__ inline AscendC::LocalTensor<int32_t> GetPipelineSyncLocal()
