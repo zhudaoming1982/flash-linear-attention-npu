@@ -325,32 +325,68 @@ inline void check_async_failure() {
 // Python caller set.  This RAII scope binds the operator's own stream for the
 // duration of one call and restores the previous thread state on exit.
 //
+// The size of the visible Cube/Vector budget does NOT identify a stream: an
+// unbound thread already reports the device default (e.g. 24C/48V), so "the
+// thread budget is at least the target stream's" proves nothing about which
+// stream is bound.  The scope therefore always applies the target stream
+// explicitly instead of borrowing whatever is currently visible.  An external
+// binding the caller wants preserved must pass its stream as `preserved_parent`
+// (see the constructor); if the caller only says it must be preserved without
+// naming it, the scope refuses rather than silently clearing it.  Otherwise the
+// class owns the thread binding (unified management).
+//
 // Nesting is tracked per thread so an inner scope never unbinds an outer one:
 //   * first (outermost) scope on the thread: Use(stream), then Unuse(stream);
 //   * nested scope on the same stream: no ACL calls, only depth bookkeeping;
 //   * nested scope on a different stream: bind the inner stream, then re-bind
 //     the outer stream on exit instead of clearing it.
-// The destructor never throws.  When the loaded CANN lacks the entry points the
-// scope degrades to a no-op and says so once, so a caller is never told a quota
-// was applied when it was not.
+// close()/the destructor clean up exactly once.  When the loaded CANN lacks the
+// entry points the scope degrades to a no-op and says so once, so a caller is
+// never told a quota was applied when it was not.
 class StreamResourceScope {
  public:
   // Outcome of binding the stream for one call.
-  //   kOk          - binding applied by this scope, or a caller binding already
-  //                  covers the stream (borrowed); the call may proceed.
+  //   kOk          - this scope applied the target stream binding; proceed.
   //   kUnavailable - this CANN has no resource entry points; the call proceeds
-  //                  unquoted and the limitation is reported once.
-  //   kConflict    - a caller binding exists but is smaller than the stream
-  //                  needs; it cannot be restored by value, so the scope refuses
-  //                  to change it and the caller must surface the error.
+  //                  unquoted and the limitation is reported once (a no-op, not
+  //                  a guarantee that soft partitioning took effect).
   //   kFailed      - a Use/Unuse/restore call failed; the caller must not launch.
-  enum class Status { kOk, kUnavailable, kConflict, kFailed };
+  enum class Status { kOk, kUnavailable, kFailed };
 
-  explicit StreamResourceScope(int64_t stream) : stream_(stream) {
+  // Sentinel: the caller does not know the previous stream binding.
+  static constexpr int64_t kNoPreservedParent = -1;
+
+  // `preserved_parent` is the caller's known prior stream binding (>= 0).  When
+  // given, close() restores that exact stream instead of returning the thread to
+  // the CANN default.  `require_preserve` makes an unknown external binding a
+  // hard error: the scope refuses to overwrite it when no parent stream is
+  // supplied.  `require_quota` turns a missing CANN resource API into a hard
+  // error instead of the compatibility no-op, for deployments that need an
+  // actual quota guarantee.  The defaults are "unified management" plus the
+  // compatibility no-op: this class owns the thread binding and Unuse()s back to
+  // the CANN default on exit, and reports a missing API once.  (CANN's Unuse is
+  // not a stack pop, and C/V budget values cannot identify a stream, so the
+  // parent must be passed explicitly -- see the ownership note above.)
+  explicit StreamResourceScope(int64_t stream,
+                               int64_t preserved_parent = kNoPreservedParent,
+                               bool require_preserve = false,
+                               bool require_quota = false)
+      : stream_(stream),
+        preserved_parent_(preserved_parent),
+        require_preserve_(require_preserve),
+        require_quota_(require_quota) {
     Api& api = api_state();
     if (!api.available) {
-      status_ = Status::kUnavailable;
-      warn_unavailable_once();
+      // A no-op must never be mistaken for "soft partitioning is in effect".
+      // Strict callers fail here; others proceed unquoted with a one-time note.
+      if (require_quota_) {
+        status_ = Status::kFailed;
+        fail_reason_ = "CANN stream resource entry points are unavailable and "
+                       "a quota guarantee was required";
+      } else {
+        status_ = Status::kUnavailable;
+        warn_unavailable_once();
+      }
       return;
     }
     ThreadState& st = thread_state();
@@ -360,6 +396,7 @@ class StreamResourceScope {
     // real binding unknown; refuse to build on top of it instead of guessing.
     if (st.polluted) {
       status_ = Status::kFailed;
+      err_code_ = -1;
       return;
     }
     if (st.depth > 0) {
@@ -370,7 +407,8 @@ class StreamResourceScope {
         status_ = Status::kOk;
         return;
       }
-      if (api.use(reinterpret_cast<void*>(stream)) == 0) {
+      const int ret = api.use(reinterpret_cast<void*>(stream));
+      if (ret == 0) {
         ++st.depth;
         st.stream = stream;
         owned_ = true;
@@ -378,84 +416,83 @@ class StreamResourceScope {
         status_ = Status::kOk;
       } else {
         status_ = Status::kFailed;
+        err_code_ = ret;
       }
       return;
     }
 
-    // Outermost scope.  When CANN can report both the thread's current binding
-    // and the target stream's limit we can tell "already covered, borrow" from
-    // "no binding, own" and from "smaller caller binding we cannot restore".
-    if (api.can_query) {
-      Res current{};
-      Res required{};
-      if (query_current(api, current) && query_stream(api, stream, required)) {
-        if (required.cube == 0 && required.vector == 0) {
-          // Stream carries no explicit limit: nothing to apply.
-          borrowed_ = true;
-          status_ = Status::kOk;
-          return;
-        }
-        if (current.cube >= required.cube && current.vector >= required.vector) {
-          // Caller binding already covers the stream; borrow, do not Use/Unuse.
-          borrowed_ = true;
-          status_ = Status::kOk;
-          return;
-        }
-        if (current.cube != 0 || current.vector != 0) {
-          // Caller binding exists but is too small, and the exact parent stream
-          // cannot be recovered from resource values alone.
-          status_ = Status::kConflict;
-          return;
-        }
-      }
-      // Query failed: fall through to the plain Use path.
+    // Outermost scope: always apply the target stream.  The visible budget is
+    // not evidence of a binding, so there is no "already covered" shortcut.
+    // If the caller requires an external binding to survive and did not supply
+    // the parent stream, refuse instead of silently clearing it on exit.
+    if (require_preserve_ && preserved_parent_ == kNoPreservedParent) {
+      status_ = Status::kFailed;
+      fail_reason_ = "an external thread binding must be preserved but no "
+                     "parent stream was provided";
+      return;
     }
-    if (api.use(reinterpret_cast<void*>(stream)) == 0) {
+    const int ret = api.use(reinterpret_cast<void*>(stream));
+    if (ret == 0) {
       st.depth = 1;
       st.stream = stream;
       owned_ = true;
       status_ = Status::kOk;
     } else {
       status_ = Status::kFailed;
+      err_code_ = ret;
     }
   }
 
   StreamResourceScope(const StreamResourceScope&) = delete;
   StreamResourceScope& operator=(const StreamResourceScope&) = delete;
 
-  ~StreamResourceScope() noexcept {
-    if (status_ == Status::kOk) {
-      (void)close_impl();
-    }
-  }
+  ~StreamResourceScope() noexcept { (void)close(); }
 
   // Explicit close returns the real outcome so a normal path can react to a
-  // failed restore instead of losing it in the destructor.
+  // failed restore instead of losing it in the destructor.  Idempotent: only
+  // the first call touches CANN; later calls return the saved result.
   Status close() noexcept {
-    if (status_ != Status::kOk) {
-      return status_;
+    if (closed_) {
+      return close_result_;
     }
-    return close_impl();
+    closed_ = true;
+    if (status_ != Status::kOk) {
+      close_result_ = status_;
+      return close_result_;
+    }
+    close_result_ = close_impl();
+    if (close_result_ == Status::kFailed) {
+      status_ = Status::kFailed;
+    }
+    return close_result_;
   }
 
-  // True when the call may proceed: owned, borrowed, or running on a CANN that
-  // has no resource entry points (old runtime, reported once).
+  // True when the call may proceed: a binding was applied (or this CANN has no
+  // resource entry points).  Once closed, the scope is no longer active.
   bool active() const {
-    return status_ == Status::kOk || status_ == Status::kUnavailable;
+    return !closed_ &&
+           (status_ == Status::kOk || status_ == Status::kUnavailable);
   }
 
   Status status() const { return status_; }
 
-  const char* reason() const {
+  // Original CANN return code behind a kFailed status, or 0.
+  int error_code() const { return err_code_; }
+
+  std::string reason() const {
     switch (status_) {
       case Status::kOk:
         return "ok";
       case Status::kUnavailable:
         return "CANN stream resource entry points are unavailable";
-      case Status::kConflict:
-        return "an existing thread resource binding is smaller than this "
-               "stream requires and cannot be restored";
       case Status::kFailed:
+        if (fail_reason_ != nullptr) {
+          return fail_reason_;
+        }
+        if (err_code_ != 0) {
+          return std::string("stream resource binding failed (CANN ret ") +
+                 std::to_string(err_code_) + ")";
+        }
         return "stream resource binding failed";
     }
     return "unknown";
@@ -464,31 +501,17 @@ class StreamResourceScope {
  private:
   using UseFn = int (*)(void*);
   using UnuseFn = int (*)(void*);
-  using GetResFn = int (*)(int type, uint32_t* value);
-  using GetStreamLimitFn = int (*)(void* stream, int type, uint32_t* value);
-
-  // Mirrors aclrtDevResLimitType: Cube=0, Vector=1.
-  static constexpr int kResCube = 0;
-  static constexpr int kResVector = 1;
 
   struct Api {
     UseFn use = nullptr;
     UnuseFn unuse = nullptr;
-    GetResFn get_res = nullptr;
-    GetStreamLimitFn get_stream_limit = nullptr;
     bool available = false;
-    bool can_query = false;
   };
 
   struct ThreadState {
     int depth = 0;
     int64_t stream = -1;
     bool polluted = false;
-  };
-
-  struct Res {
-    uint32_t cube = 0;
-    uint32_t vector = 0;
   };
 
   static Api& api_state() {
@@ -499,15 +522,7 @@ class StreamResourceScope {
           runtime.acl_rt_symbol("aclrtUseStreamResInCurrentThread"));
       result.unuse = reinterpret_cast<UnuseFn>(
           runtime.acl_rt_symbol("aclrtUnuseStreamResInCurrentThread"));
-      result.get_res = reinterpret_cast<GetResFn>(
-          runtime.acl_rt_symbol("aclrtGetResInCurrentThread"));
-      result.get_stream_limit = reinterpret_cast<GetStreamLimitFn>(
-          runtime.acl_rt_symbol("aclrtGetStreamResLimit"));
       result.available = result.use != nullptr && result.unuse != nullptr;
-      // Only treat the query path as usable when both entry points exist; a
-      // half-resolved pair would misjudge an existing caller binding.
-      result.can_query =
-          result.get_res != nullptr && result.get_stream_limit != nullptr;
       return result;
     }();
     return api;
@@ -518,30 +533,14 @@ class StreamResourceScope {
     return state;
   }
 
-  static bool query_current(Api& api, Res& out) {
-    uint32_t cube = 0;
-    uint32_t vector = 0;
-    if (api.get_res(kResCube, &cube) != 0 ||
-        api.get_res(kResVector, &vector) != 0) {
-      return false;
-    }
-    out.cube = cube;
-    out.vector = vector;
-    return true;
-  }
-
-  static bool query_stream(Api& api, int64_t stream, Res& out) {
-    uint32_t cube = 0;
-    uint32_t vector = 0;
-    if (api.get_stream_limit(reinterpret_cast<void*>(stream), kResCube, &cube) != 0 ||
-        api.get_stream_limit(reinterpret_cast<void*>(stream), kResVector, &vector) != 0) {
-      return false;
-    }
-    out.cube = cube;
-    out.vector = vector;
-    return true;
-  }
-
+  // A failed restore leaves the real binding unknown, so this thread is marked
+  // polluted for the rest of its lifetime and every later scope refuses to
+  // build on it.  This is intentionally terminal: a safe reset would have to
+  // restore both the CANN resources and this class's thread-local depth/stream
+  // while excluding active nesting, and there is no declared way to make the
+  // thread serviceable again by resetting the CANN context alone.  Recovery is
+  // the worker lifecycle's job (rebuild the execution thread or process), not a
+  // silent in-place clear here.
   static void mark_polluted() {
     thread_state().polluted = true;
     static std::once_flag once;
@@ -564,28 +563,45 @@ class StreamResourceScope {
       return Status::kOk;
     }
     if (rebound_) {
-      if (api.use(reinterpret_cast<void*>(prev_stream_)) == 0) {
+      const int ret = api.use(reinterpret_cast<void*>(prev_stream_));
+      if (ret == 0) {
         st.stream = prev_stream_;
         st.depth = prev_depth_;
         return Status::kOk;
       }
       // Keep the real state (still bound to the inner stream); do not pretend
       // the parent was restored.
+      err_code_ = ret;
       mark_polluted();
       return Status::kFailed;
     }
     if (owned_) {
-      if (api.unuse(reinterpret_cast<void*>(stream_)) == 0) {
+      // Restore a caller-declared parent binding when we have one; otherwise
+      // return the thread to the CANN default (unified management).
+      if (preserved_parent_ >= 0) {
+        const int ret = api.use(reinterpret_cast<void*>(preserved_parent_));
+        if (ret == 0) {
+          st.depth = 0;
+          st.stream = -1;
+          return Status::kOk;
+        }
+        err_code_ = ret;
+        mark_polluted();
+        return Status::kFailed;
+      }
+      const int ret = api.unuse(reinterpret_cast<void*>(stream_));
+      if (ret == 0) {
         st.depth = 0;
         st.stream = -1;
         return Status::kOk;
       }
       // Unuse failed: the binding is still present, so leave the bookkeeping in
       // place and flag the thread instead of clearing it to "unbound".
+      err_code_ = ret;
       mark_polluted();
       return Status::kFailed;
     }
-    return Status::kOk;  // borrowed or no-op
+    return Status::kOk;  // no-op
   }
 
   static void warn_unavailable_once() {
@@ -599,13 +615,19 @@ class StreamResourceScope {
   }
 
   int64_t stream_;
+  int64_t preserved_parent_;
+  bool require_preserve_;
+  bool require_quota_;
   int prev_depth_{0};
   int64_t prev_stream_{-1};
   bool owned_{false};
-  bool borrowed_{false};
   bool rebound_{false};
   bool nested_{false};
+  bool closed_{false};
+  int err_code_{0};
+  const char* fail_reason_{nullptr};
   Status status_{Status::kUnavailable};
+  Status close_result_{Status::kOk};
 };
 
 // The argument tuple the macro builds is a tuple of references to holders, so
@@ -685,8 +707,8 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     StreamResourceScope scope(stream);
     if (!scope.active()) {
       // A resource failure is not a queueable-retry condition: report it on the
-      // async channel and never submit unbound work.
-      report_async_failure(api, -1);
+      // async channel with the original CANN code and never submit unbound work.
+      report_async_failure(api, scope.error_code() != 0 ? scope.error_code() : -1);
       {
         std::lock_guard<std::mutex> guard(async_failure_mutex());
         async_failure_message() += std::string(". Stream resource binding: ") +
@@ -700,8 +722,15 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     if (ret != 0) {
       report_async_failure(api, ret);
     }
+    // Clean up explicitly so a failed restore is visible rather than lost in the
+    // destructor.  The primary launch error (if any) keeps priority.
+    const StreamResourceScope::Status close_status = scope.close();
     // The descriptors have done their job once the launch has been submitted.
     state->release();
+    if (ret == 0 && close_status == StreamResourceScope::Status::kFailed) {
+      report_async_failure(api + " stream restore",
+                           scope.error_code() != 0 ? scope.error_code() : -1);
+    }
     return ret;
   };
   // The queue entry moves the callable out of `call`, so its state (and with it
@@ -781,6 +810,8 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   // is wrapped independently below: with TASK_QUEUE_ENABLE=0 the enqueue is
   // synchronous, so a single outer scope would bind twice.
   int get_ret = 0;
+  std::string get_details;
+  std::string get_cleanup_error;
   {
     detail::StreamResourceScope scope(stream);
     if (!scope.active()) {
@@ -792,13 +823,27 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
         get_workspace, args,
         std::make_index_sequence<std::tuple_size<Elements>::value>{},
         &workspace_size, &executor);
+    if (get_ret != 0) {
+      // Capture the primary error before the scope restores the thread, so a
+      // cleanup message cannot replace it.
+      get_details = runtime.recent_error_message();
+    }
+    if (scope.close() == detail::StreamResourceScope::Status::kFailed) {
+      get_cleanup_error = scope.reason();
+    }
   }
   if (get_ret != 0) {
-    const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base +
                              "GetWorkspaceSize failed: " +
                              std::to_string(get_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
+                             (get_details.empty() ? "" : ". Error message: " + get_details));
+  }
+  if (!get_cleanup_error.empty()) {
+    // A failed restore leaves the thread's resource binding unknown, so do not
+    // submit the kernel on this state.
+    throw std::runtime_error("fla_npu(stable): " + base +
+                             " stream resource restore failed: " +
+                             get_cleanup_error);
   }
   if (trace_enabled()) {
     trace_once(api, workspace_size, stream);
@@ -840,6 +885,8 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   }
 
   int launch_ret = 0;
+  std::string launch_details;
+  std::string launch_cleanup_error;
   {
     detail::StreamResourceScope scope(stream);
     if (!scope.active()) {
@@ -849,12 +896,23 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
     }
     launch_ret = launch(workspace_ptr, workspace_size, executor,
                         reinterpret_cast<void*>(stream));
+    if (launch_ret != 0) {
+      // Capture the primary error before the scope restores the thread.
+      launch_details = runtime.recent_error_message();
+    }
+    if (scope.close() == detail::StreamResourceScope::Status::kFailed) {
+      launch_cleanup_error = scope.reason();
+    }
   }
   if (launch_ret != 0) {
-    const auto details = runtime.recent_error_message();
     throw std::runtime_error("fla_npu(stable): " + base + " failed: " +
                              std::to_string(launch_ret) +
-                             (details.empty() ? "" : ". Error message: " + details));
+                             (launch_details.empty() ? "" : ". Error message: " + launch_details));
+  }
+  if (!launch_cleanup_error.empty()) {
+    throw std::runtime_error("fla_npu(stable): " + base +
+                             " stream resource restore failed: " +
+                             launch_cleanup_error);
   }
 }
 

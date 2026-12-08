@@ -262,8 +262,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35StateOutput(gert::TilingConte
     }
 
     const auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    // arch35 融合 H/O 以 MIX_AIC_1_2 编译；启动规模取 CANN 预算折算的有效 MIX 组数。
-    const auto coreBudget = GetGdnCoreBudget(platform);
+    // arch35 融合 H/O 明确以 MIX_AIC_1_2 编译；显式传入 1:2 配比，避免套用
+    // standalone 在 A6 上的 1:1 默认值。启动规模取 CANN 预算折算的有效 MIX 组数。
+    const auto coreBudget = GetGdnCoreBudget(platform, GDN::GDN_VECTOR_SUBBLOCKS);
     if (!coreBudget.valid) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             context->GetNodeName(), "cube/vector budget",

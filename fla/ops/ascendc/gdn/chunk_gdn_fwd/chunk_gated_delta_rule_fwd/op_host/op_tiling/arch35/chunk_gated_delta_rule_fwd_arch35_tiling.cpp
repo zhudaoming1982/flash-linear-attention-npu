@@ -284,8 +284,9 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         valueHeads == MAIN_MODEL_V_HEADS && tokens == MAIN_MODEL_TOKENS &&
         kDim == SUPPORTED_K_DIM && vDim == SUPPORTED_V_DIM_128 && *chunkSize == CHUNK_64 &&
         IsShape(cuShape, {2}) && varlenChunks == MAIN_MODEL_CHUNKS && *outputFinalState;
-    // Cube/Vector 预算来自 CANN；arch35 融合 kernel 以 MIX_AIC_1_2 编译。
-    const auto coreBudget = GetGdnCoreBudget(platform);
+    // Cube/Vector 预算来自 CANN；arch35 融合 kernel 明确以 MIX_AIC_1_2 编译，
+    // 显式传入 1:2 配比，避免套用 standalone 在 A6 上的 1:1 默认值。
+    const auto coreBudget = GetGdnCoreBudget(platform, GDN::GDN_VECTOR_SUBBLOCKS);
     if (!coreBudget.valid) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
             context->GetNodeName(), "cube/vector budget",
