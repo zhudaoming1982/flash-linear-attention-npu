@@ -31,6 +31,7 @@
 
 
 #include "kernel_operator.h"
+#include "../../../../../common/gdn_core_budget_policy.h"
 using namespace Catlass;
 using namespace tla;
 

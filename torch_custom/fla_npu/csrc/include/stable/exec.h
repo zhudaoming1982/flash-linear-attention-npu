@@ -335,93 +335,161 @@ inline void check_async_failure() {
 // was applied when it was not.
 class StreamResourceScope {
  public:
+  // Outcome of binding the stream for one call.
+  //   kOk          - binding applied by this scope, or a caller binding already
+  //                  covers the stream (borrowed); the call may proceed.
+  //   kUnavailable - this CANN has no resource entry points; the call proceeds
+  //                  unquoted and the limitation is reported once.
+  //   kConflict    - a caller binding exists but is smaller than the stream
+  //                  needs; it cannot be restored by value, so the scope refuses
+  //                  to change it and the caller must surface the error.
+  //   kFailed      - a Use/Unuse/restore call failed; the caller must not launch.
+  enum class Status { kOk, kUnavailable, kConflict, kFailed };
+
   explicit StreamResourceScope(int64_t stream) : stream_(stream) {
     Api& api = api_state();
     if (!api.available) {
-      state_ = Kind::kUnavailable;
+      status_ = Status::kUnavailable;
       warn_unavailable_once();
       return;
     }
     ThreadState& st = thread_state();
     prev_depth_ = st.depth;
     prev_stream_ = st.stream;
+    // A previous close()/destructor that could not restore the thread leaves the
+    // real binding unknown; refuse to build on top of it instead of guessing.
+    if (st.polluted) {
+      status_ = Status::kFailed;
+      return;
+    }
     if (st.depth > 0) {
+      // Nesting managed by this class: the outer scope owns the binding.
       if (st.stream == stream) {
         ++st.depth;
-        state_ = Kind::kNestedSame;
+        nested_ = true;
+        status_ = Status::kOk;
         return;
       }
       if (api.use(reinterpret_cast<void*>(stream)) == 0) {
         ++st.depth;
         st.stream = stream;
-        state_ = Kind::kRebound;
+        owned_ = true;
+        rebound_ = true;
+        status_ = Status::kOk;
       } else {
-        state_ = Kind::kFailed;
+        status_ = Status::kFailed;
       }
       return;
+    }
+
+    // Outermost scope.  When CANN can report both the thread's current binding
+    // and the target stream's limit we can tell "already covered, borrow" from
+    // "no binding, own" and from "smaller caller binding we cannot restore".
+    if (api.can_query) {
+      Res current{};
+      Res required{};
+      if (query_current(api, current) && query_stream(api, stream, required)) {
+        if (required.cube == 0 && required.vector == 0) {
+          // Stream carries no explicit limit: nothing to apply.
+          borrowed_ = true;
+          status_ = Status::kOk;
+          return;
+        }
+        if (current.cube >= required.cube && current.vector >= required.vector) {
+          // Caller binding already covers the stream; borrow, do not Use/Unuse.
+          borrowed_ = true;
+          status_ = Status::kOk;
+          return;
+        }
+        if (current.cube != 0 || current.vector != 0) {
+          // Caller binding exists but is too small, and the exact parent stream
+          // cannot be recovered from resource values alone.
+          status_ = Status::kConflict;
+          return;
+        }
+      }
+      // Query failed: fall through to the plain Use path.
     }
     if (api.use(reinterpret_cast<void*>(stream)) == 0) {
       st.depth = 1;
       st.stream = stream;
-      state_ = Kind::kBound;
+      owned_ = true;
+      status_ = Status::kOk;
     } else {
-      state_ = Kind::kFailed;
+      status_ = Status::kFailed;
     }
   }
 
   StreamResourceScope(const StreamResourceScope&) = delete;
   StreamResourceScope& operator=(const StreamResourceScope&) = delete;
 
-  ~StreamResourceScope() {
-    Api& api = api_state();
-    if (!api.available) {
-      return;
-    }
-    ThreadState& st = thread_state();
-    switch (state_) {
-      case Kind::kBound:
-        // Ignore a failing unuse: the destructor cannot report it, and the
-        // async-failure channel is for launch status only.
-        api.unuse(reinterpret_cast<void*>(stream_));
-        st.depth = 0;
-        st.stream = -1;
-        break;
-      case Kind::kRebound:
-        if (api.use(reinterpret_cast<void*>(prev_stream_)) == 0) {
-          st.stream = prev_stream_;
-        }
-        st.depth = prev_depth_;
-        break;
-      case Kind::kNestedSame:
-        st.depth = prev_depth_;
-        break;
-      default:
-        break;
+  ~StreamResourceScope() noexcept {
+    if (status_ == Status::kOk) {
+      (void)close_impl();
     }
   }
 
-  // True when this scope bound (or inherited) the requested stream's resources.
+  // Explicit close returns the real outcome so a normal path can react to a
+  // failed restore instead of losing it in the destructor.
+  Status close() noexcept {
+    if (status_ != Status::kOk) {
+      return status_;
+    }
+    return close_impl();
+  }
+
+  // True when the call may proceed: owned, borrowed, or running on a CANN that
+  // has no resource entry points (old runtime, reported once).
   bool active() const {
-    return state_ == Kind::kBound || state_ == Kind::kRebound ||
-           state_ == Kind::kNestedSame;
+    return status_ == Status::kOk || status_ == Status::kUnavailable;
+  }
+
+  Status status() const { return status_; }
+
+  const char* reason() const {
+    switch (status_) {
+      case Status::kOk:
+        return "ok";
+      case Status::kUnavailable:
+        return "CANN stream resource entry points are unavailable";
+      case Status::kConflict:
+        return "an existing thread resource binding is smaller than this "
+               "stream requires and cannot be restored";
+      case Status::kFailed:
+        return "stream resource binding failed";
+    }
+    return "unknown";
   }
 
  private:
   using UseFn = int (*)(void*);
   using UnuseFn = int (*)(void*);
+  using GetResFn = int (*)(int type, uint32_t* value);
+  using GetStreamLimitFn = int (*)(void* stream, int type, uint32_t* value);
+
+  // Mirrors aclrtDevResLimitType: Cube=0, Vector=1.
+  static constexpr int kResCube = 0;
+  static constexpr int kResVector = 1;
 
   struct Api {
     UseFn use = nullptr;
     UnuseFn unuse = nullptr;
+    GetResFn get_res = nullptr;
+    GetStreamLimitFn get_stream_limit = nullptr;
     bool available = false;
+    bool can_query = false;
   };
 
   struct ThreadState {
     int depth = 0;
     int64_t stream = -1;
+    bool polluted = false;
   };
 
-  enum class Kind { kUnavailable, kFailed, kBound, kRebound, kNestedSame };
+  struct Res {
+    uint32_t cube = 0;
+    uint32_t vector = 0;
+  };
 
   static Api& api_state() {
     static Api api = [] {
@@ -431,7 +499,15 @@ class StreamResourceScope {
           runtime.acl_rt_symbol("aclrtUseStreamResInCurrentThread"));
       result.unuse = reinterpret_cast<UnuseFn>(
           runtime.acl_rt_symbol("aclrtUnuseStreamResInCurrentThread"));
+      result.get_res = reinterpret_cast<GetResFn>(
+          runtime.acl_rt_symbol("aclrtGetResInCurrentThread"));
+      result.get_stream_limit = reinterpret_cast<GetStreamLimitFn>(
+          runtime.acl_rt_symbol("aclrtGetStreamResLimit"));
       result.available = result.use != nullptr && result.unuse != nullptr;
+      // Only treat the query path as usable when both entry points exist; a
+      // half-resolved pair would misjudge an existing caller binding.
+      result.can_query =
+          result.get_res != nullptr && result.get_stream_limit != nullptr;
       return result;
     }();
     return api;
@@ -442,21 +518,94 @@ class StreamResourceScope {
     return state;
   }
 
+  static bool query_current(Api& api, Res& out) {
+    uint32_t cube = 0;
+    uint32_t vector = 0;
+    if (api.get_res(kResCube, &cube) != 0 ||
+        api.get_res(kResVector, &vector) != 0) {
+      return false;
+    }
+    out.cube = cube;
+    out.vector = vector;
+    return true;
+  }
+
+  static bool query_stream(Api& api, int64_t stream, Res& out) {
+    uint32_t cube = 0;
+    uint32_t vector = 0;
+    if (api.get_stream_limit(reinterpret_cast<void*>(stream), kResCube, &cube) != 0 ||
+        api.get_stream_limit(reinterpret_cast<void*>(stream), kResVector, &vector) != 0) {
+      return false;
+    }
+    out.cube = cube;
+    out.vector = vector;
+    return true;
+  }
+
+  static void mark_polluted() {
+    thread_state().polluted = true;
+    static std::once_flag once;
+    std::call_once(once, [] {
+      std::fprintf(stderr,
+                   "[fla_npu(stable)] stream resource restore failed; this "
+                   "thread's resource binding is now unknown and further "
+                   "launches on it are refused\n");
+    });
+  }
+
+  Status close_impl() noexcept {
+    Api& api = api_state();
+    if (!api.available) {
+      return Status::kUnavailable;
+    }
+    ThreadState& st = thread_state();
+    if (nested_) {
+      st.depth = prev_depth_;
+      return Status::kOk;
+    }
+    if (rebound_) {
+      if (api.use(reinterpret_cast<void*>(prev_stream_)) == 0) {
+        st.stream = prev_stream_;
+        st.depth = prev_depth_;
+        return Status::kOk;
+      }
+      // Keep the real state (still bound to the inner stream); do not pretend
+      // the parent was restored.
+      mark_polluted();
+      return Status::kFailed;
+    }
+    if (owned_) {
+      if (api.unuse(reinterpret_cast<void*>(stream_)) == 0) {
+        st.depth = 0;
+        st.stream = -1;
+        return Status::kOk;
+      }
+      // Unuse failed: the binding is still present, so leave the bookkeeping in
+      // place and flag the thread instead of clearing it to "unbound".
+      mark_polluted();
+      return Status::kFailed;
+    }
+    return Status::kOk;  // borrowed or no-op
+  }
+
   static void warn_unavailable_once() {
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
+    static std::once_flag once;
+    std::call_once(once, [] {
       std::fprintf(stderr,
                    "[fla_npu(stable)] aclrtUseStreamResInCurrentThread is "
                    "unavailable; CANN stream resource quotas are not applied "
                    "by this launcher\n");
-    }
+    });
   }
 
   int64_t stream_;
   int prev_depth_{0};
   int64_t prev_stream_{-1};
-  Kind state_{Kind::kUnavailable};
+  bool owned_{false};
+  bool borrowed_{false};
+  bool rebound_{false};
+  bool nested_{false};
+  Status status_{Status::kUnavailable};
 };
 
 // The argument tuple the macro builds is a tuple of references to holders, so
@@ -534,6 +683,18 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     // The consumer thread does not inherit the caller's stream binding, so the
     // launch binds this stream's resources itself for the duration of the call.
     StreamResourceScope scope(stream);
+    if (!scope.active()) {
+      // A resource failure is not a queueable-retry condition: report it on the
+      // async channel and never submit unbound work.
+      report_async_failure(api, -1);
+      {
+        std::lock_guard<std::mutex> guard(async_failure_mutex());
+        async_failure_message() += std::string(". Stream resource binding: ") +
+                                  scope.reason();
+      }
+      state->release();
+      return -1;
+    }
     const int ret = launch(workspace_ptr, workspace_size, executor,
                            reinterpret_cast<void*>(stream));
     if (ret != 0) {
@@ -622,6 +783,11 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   int get_ret = 0;
   {
     detail::StreamResourceScope scope(stream);
+    if (!scope.active()) {
+      throw std::runtime_error("fla_npu(stable): " + base +
+                               " could not bind stream resources: " +
+                               scope.reason());
+    }
     get_ret = detail::call_get_workspace(
         get_workspace, args,
         std::make_index_sequence<std::tuple_size<Elements>::value>{},
@@ -676,6 +842,11 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   int launch_ret = 0;
   {
     detail::StreamResourceScope scope(stream);
+    if (!scope.active()) {
+      throw std::runtime_error("fla_npu(stable): " + base +
+                               " could not bind stream resources: " +
+                               scope.reason());
+    }
     launch_ret = launch(workspace_ptr, workspace_size, executor,
                         reinterpret_cast<void*>(stream));
   }

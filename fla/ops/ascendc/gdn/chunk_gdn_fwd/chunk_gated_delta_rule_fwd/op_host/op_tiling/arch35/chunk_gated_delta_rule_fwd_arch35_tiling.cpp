@@ -11,6 +11,7 @@
 #include "../../../op_kernel/internal/operators/chunk_gated_delta_rule_fwd_h/op_kernel/chunk_gated_delta_rule_fwd_h_struct.h"
 #include "../../../op_kernel/internal/gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output_struct.h"
 #include "../../../op_kernel/internal/arch35/chunk_gated_delta_rule_fwd_arch35_struct.h"
+#include "../arch22/gdn_core_budget.h"
 
 #include "securec.h"
 #include "tiling/tiling_api.h"
@@ -283,8 +284,16 @@ ge::graphStatus Tiling4ChunkGatedDeltaRuleFwdArch35(gert::TilingContext *context
         valueHeads == MAIN_MODEL_V_HEADS && tokens == MAIN_MODEL_TOKENS &&
         kDim == SUPPORTED_K_DIM && vDim == SUPPORTED_V_DIM_128 && *chunkSize == CHUNK_64 &&
         IsShape(cuShape, {2}) && varlenChunks == MAIN_MODEL_CHUNKS && *outputFinalState;
-    const uint64_t aicCoreNum = std::max<uint64_t>(1, platform.GetCoreNumAic());
-    const uint64_t aivCoreNum = std::max<uint64_t>(1, platform.GetCoreNumAiv());
+    // Cube/Vector 预算来自 CANN；arch35 融合 kernel 以 MIX_AIC_1_2 编译。
+    const auto coreBudget = GetGdnCoreBudget(platform);
+    if (!coreBudget.valid) {
+        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+            context->GetNodeName(), "cube/vector budget",
+            "CANN budgets cannot form one MIX_AIC_1_2 group");
+        return ge::GRAPH_FAILED;
+    }
+    const uint64_t aicCoreNum = coreBudget.mixedCube;
+    const uint64_t aivCoreNum = std::min<uint64_t>(coreBudget.vectorNum, aicCoreNum * 2);
     const uint64_t systemWorkspace = platform.GetLibApiWorkSpaceSize();
     size_t *workspaceSizes = context->GetWorkspaceSizes(1);
     OP_CHECK_NULL_WITH_CONTEXT(context, workspaceSizes);
