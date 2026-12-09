@@ -736,12 +736,13 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
         async_failure_message() += std::string(". Stream resource binding: ") +
                                   scope.reason();
       }
-      using DestroyExector = uint32_t (*)(aclOpExecutor*);
-      auto destroy = reinterpret_cast<DestroyExector>(
-          runtime::instnace().acl_rt_symbol("aclrtDestroyOpExecutor"));
+      using DestroyExecutor = int32_t (*)(aclOpExecutor*);
+      auto destroy = reinterpret_cast<DestroyExecutor>(
+          Runtime::instance().acl_rt_symbol("aclDestroyAclOpExecutor"));
       if (destroy && executor) {
-        const auto cleanup_ret = destroy(executor);
-        std::fprintf(stderr,"[executor-probe] cancel-before-launch: %u\n");
+        const int32_t cleanup_ret = destroy(executor);
+        std::fprintf(stderr, "[executor-probe] cancel-before-launch: %d\n",
+                     cleanup_ret);
       }
       state->release();
       return -1;
