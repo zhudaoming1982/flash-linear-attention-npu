@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "runtime.h"
 #include "stable/acl_meta.h"
 
 namespace fla_npu_stable {
@@ -683,10 +684,69 @@ inline Held hold_args(Tuple& args, std::index_sequence<I...>) {
 // submitted ahead of it.
 template <class Held>
 struct QueuedLaunch {
+  explicit QueuedLaunch(aclOpExecutor* executor) : pending_executor(executor) {}
+  ~QueuedLaunch()  noexcept {cancel_executor();}
+  
   std::optional<Held> held;
+  std::mutex mutex;
+  bool callback_started = false;
+  aclOpExecutor* pending_executor = nullptr;
 
-  void release() { held.reset(); }
+  bool start_callback()  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (callback_started || !held.has_value()) {
+      return false;
+    }
+    callback_started = true;
+    return true;
+  }
+
+  bool restore_for_inline(Held& destination)  {
+    std::lock_guard<std::mutex> lock(mutex);
+    // The queued callback claims ownership by setting callback_started; if it has
+    // already started, the descriptors must not be stolen back for an inline
+    // launch.  Only an enqueue that never started may hand them back.
+    if (callback_started || !held.has_value()) {
+      return false;
+    }
+    destination = std::move(*held);
+    held.reset();
+    pending_executor = nullptr;
+    return true;
+  }
+
+  void handoff_executor()  {
+    std::lock_guard<std::mutex> lock(mutex);
+    pending_executor = nullptr;
+  }
+
+  void cancel_executor() noexcept {
+    aclOpExecutor* executor = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      executor = std::exchange(pending_executor, nullptr);
+    }
+    if (executor == nullptr) {
+      return;
+    }
+    using DestroyExecutor = int32_t (*)(aclOpExecutor*);
+    auto destroy = reinterpret_cast<DestroyExecutor>(
+      Runtime::instance().acl_rt_symbol("aclDestroyAclOpExecutor"));
+    if (destroy != nullptr) {
+      const int32_t ret = destroy(executor);
+      std::fprintf(stderr, "[fla_npu(stable)] cancel-before-launch: %d\n", ret);
+    }else {
+      std::fprintf(stderr, "[fla_npu(stable)] executor cleanup API unavailable\n");
+    }
+  }
+
+  void release() {
+    std::lock_guard<std::mutex> lock(mutex);
+    held.reset();
+  }
 };
+
+
 
 // Hand one launch to torch_npu's task queue, and say whether it went there.
 //
@@ -718,12 +778,15 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
   if (!runtime.enqueue_enabled()) {
     return false;
   }
-  auto state = std::make_shared<QueuedLaunch<std::remove_reference_t<Held>>>();
+  auto state = std::make_shared<QueuedLaunch<std::remove_reference_t<Held>>>(executor);
   state->held.emplace(std::move(held));
   // `api` is a literal in every caller, so the pointer is enough to capture and
   // costs nothing per call.
   auto call = [state, launch, workspace_ptr, workspace_size, executor, api,
                stream]() -> int {
+    if (!state->start_callback()) {
+      return 0;
+    }
     // The consumer thread does not inherit the caller's stream binding, so the
     // launch binds this stream's resources itself for the duration of the call.
     StreamResourceScope scope(stream);
@@ -736,17 +799,11 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
         async_failure_message() += std::string(". Stream resource binding: ") +
                                   scope.reason();
       }
-      using DestroyExecutor = int32_t (*)(aclOpExecutor*);
-      auto destroy = reinterpret_cast<DestroyExecutor>(
-          Runtime::instance().acl_rt_symbol("aclDestroyAclOpExecutor"));
-      if (destroy && executor) {
-        const int32_t cleanup_ret = destroy(executor);
-        std::fprintf(stderr, "[executor-probe] cancel-before-launch: %d\n",
-                     cleanup_ret);
-      }
+      state->cancel_executor();
       state->release();
       return -1;
     }
+    state->handoff_executor();
     const int ret = launch(workspace_ptr, workspace_size, executor,
                            reinterpret_cast<void*>(stream));
     if (ret != 0) {
@@ -767,14 +824,15 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
   // every descriptor) lives exactly as long as the entry does.
   try {
     runtime.enqueue(api, call);
-  } catch (const std::exception&) {
-    // The enqueue was refused before it wrote to the queue, so nothing has been
-    // submitted: hand the caller back its arguments and let it take the inline
-    // path, which is how this stream was served before the queue existed.
-    held = std::move(*state->held);
-    state->release();
+  } catch (const std::exception& error) {
+    const bool stream_refused = std::string(error.what()).find("External NPU stream is not supported by task queue enqueue") != std::string::npos;
+    if(!stream_refused || !state->restore_for_inline(held)) {
+      check_async_failure();
+      throw;
+    }
     return false;
   }
+  check_async_failure();
   return true;
 }
 
