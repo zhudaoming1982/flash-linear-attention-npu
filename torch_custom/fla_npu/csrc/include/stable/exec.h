@@ -375,6 +375,12 @@ class StreamResourceScope {
         preserved_parent_(preserved_parent),
         require_preserve_(require_preserve),
         require_quota_(require_quota) {
+    if (preserved_parent_ < kNoPreservedParent) {
+      status_ = Sattus::kFailed;
+      fail_reason_ = "preserved parent must be a valid onnegative stream or"
+                    "kNoPreservedParent";
+      return;
+    }
     Api& api = api_state();
     if (!api.available) {
       // A no-op must never be mistaken for "soft partitioning is in effect".
@@ -396,7 +402,7 @@ class StreamResourceScope {
     // real binding unknown; refuse to build on top of it instead of guessing.
     if (st.polluted) {
       status_ = Status::kFailed;
-      err_code_ = -1;
+      err_code_ = st.error_code != 0 ？ st.error_code : -1;
       return;
     }
     if (st.depth > 0) {
@@ -512,6 +518,7 @@ class StreamResourceScope {
     int depth = 0;
     int64_t stream = -1;
     bool polluted = false;
+    int error_code = 0;
   };
 
   static Api& api_state() {
@@ -541,15 +548,24 @@ class StreamResourceScope {
   // thread serviceable again by resetting the CANN context alone.  Recovery is
   // the worker lifecycle's job (rebuild the execution thread or process), not a
   // silent in-place clear here.
-  static void mark_polluted() {
-    thread_state().polluted = true;
+  static void mark_polluted(int error_code) noexcept {
+    ThreadState& st = thread_state();
+    st.polluted = true;
+    if (st.error_code == 0) {
+      st.error_code = error_code;
+    }
     static std::once_flag once;
-    std::call_once(once, [] {
+    try {
+      std::call_once(once, [] {
       std::fprintf(stderr,
                    "[fla_npu(stable)] stream resource restore failed; this "
                    "thread's resource binding is now unknown and further "
                    "launches on it are refused\n");
-    });
+      });
+    } catch(...) {
+    std::fprintf(stderr,"[fla_npu(stable)] resource restore failed: %d\n",
+                error_code);
+    }
   }
 
   Status close_impl() noexcept {
@@ -558,6 +574,12 @@ class StreamResourceScope {
       return Status::kUnavailable;
     }
     ThreadState& st = thread_state();
+    // An inner restore failure makes the whole thread binding uncertain. An
+    //outer cloase must no Unuse/rebind and fabricate a recovered parent state.
+    if (st.polluted) {
+      err_code_ = st.error_code != 0 ? st.error_code : -1;
+      return Status::kFailed;
+    }
     if (nested_) {
       st.depth = prev_depth_;
       return Status::kOk;
@@ -572,7 +594,7 @@ class StreamResourceScope {
       // Keep the real state (still bound to the inner stream); do not pretend
       // the parent was restored.
       err_code_ = ret;
-      mark_polluted();
+      mark_polluted(ret);
       return Status::kFailed;
     }
     if (owned_) {
@@ -586,7 +608,7 @@ class StreamResourceScope {
           return Status::kOk;
         }
         err_code_ = ret;
-        mark_polluted();
+        mark_polluted(ret);
         return Status::kFailed;
       }
       const int ret = api.unuse(reinterpret_cast<void*>(stream_));
@@ -598,7 +620,7 @@ class StreamResourceScope {
       // Unuse failed: the binding is still present, so leave the bookkeeping in
       // place and flag the thread instead of clearing it to "unbound".
       err_code_ = ret;
-      mark_polluted();
+      mark_polluted(ret);
       return Status::kFailed;
     }
     return Status::kOk;  // no-op
@@ -728,7 +750,7 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     // The descriptors have done their job once the launch has been submitted.
     state->release();
     if (ret == 0 && close_status == StreamResourceScope::Status::kFailed) {
-      report_async_failure(api + " stream restore",
+      report_async_failure(strd::string(api) + " stream restore",
                            scope.error_code() != 0 ? scope.error_code() : -1);
     }
     return ret;
