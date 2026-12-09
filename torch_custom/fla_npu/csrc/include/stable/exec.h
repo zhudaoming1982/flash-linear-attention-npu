@@ -574,8 +574,8 @@ class StreamResourceScope {
       return Status::kUnavailable;
     }
     ThreadState& st = thread_state();
-    // An inner restore failure makes the whole thread binding uncertain. An
-    //outer cloase must no Unuse/rebind and fabricate a recovered parent state.
+    // An inner restore failure makes the whole thread binding uncertain.  An
+    // outer close must not Unuse/rebind and fabricate a recovered parent state.
     if (st.polluted) {
       err_code_ = st.error_code != 0 ? st.error_code : -1;
       return Status::kFailed;
