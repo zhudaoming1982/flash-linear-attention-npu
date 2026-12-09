@@ -376,7 +376,7 @@ class StreamResourceScope {
         require_preserve_(require_preserve),
         require_quota_(require_quota) {
     if (preserved_parent_ < kNoPreservedParent) {
-      status_ = Sattus::kFailed;
+      status_ = Status::kFailed;
       fail_reason_ = "preserved parent must be a valid onnegative stream or"
                     "kNoPreservedParent";
       return;
@@ -402,7 +402,7 @@ class StreamResourceScope {
     // real binding unknown; refuse to build on top of it instead of guessing.
     if (st.polluted) {
       status_ = Status::kFailed;
-      err_code_ = st.error_code != 0 ？ st.error_code : -1;
+      err_code_ = st.error_code != 0 ? st.error_code : -1;
       return;
     }
     if (st.depth > 0) {
@@ -750,7 +750,7 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
     // The descriptors have done their job once the launch has been submitted.
     state->release();
     if (ret == 0 && close_status == StreamResourceScope::Status::kFailed) {
-      report_async_failure(strd::string(api) + " stream restore",
+      report_async_failure(std::string(api) + " stream restore",
                            scope.error_code() != 0 ? scope.error_code() : -1);
     }
     return ret;
