@@ -657,6 +657,49 @@ class StreamResourceScope {
 // it cannot be handed to the task queue as it stands: the queue runs the launch
 // after the calling full-expression is gone.  These turn it into a tuple of
 // values (the holders are movable) that the queue entry owns.
+class PreparedExecutor {
+  public:
+    PreparedExecutor(): destroy_(destroy_api()) {
+      if (destroy_ == nullptr) {
+        throw std::runtime_error(
+          "fla_npu(stable):aclDestroyAclOpExecutor is unavailable; "
+          "cannot safely manage a prepared executor");
+      }
+    }
+    PreparedExecutor(const PreparedExecutor&) = delete;
+    PreparedExecutor& operator = (const PreparedExecutor&) = delete;
+    ~PreparedExecutor() noexcept { cancel();}
+
+    void adopt(aclOpExecutor* executor) noexcept { executor_ = executor; }
+    aclOpExecutor* get() const noexcept { return executor_;}
+    aclOpExecutor* release() noexcept {
+      return std::exchange(executor_, nullptr);
+    }
+    void cancel() noexcept {
+      aclOpExecutor* executor = release();
+      if (executor == nullptr) {
+        return;
+      }
+      const int32_t ret = destroy_(executor);
+      if(ret != 0) {
+        // Preserve the original exception ; never retry a pointer whose cleanup
+        // outcome is unknown
+        std::fprintf(stderr,
+        "[fla_npu(stable)] prepared executor cleanup failed: %d\n", ret);
+      }
+    }
+
+    private:
+    using DestroyFn = int32_t (*)(aclOpExecutor*);
+    static DestroyFn destroy_api() {
+      static const auto destroy = reinterpret_cast<DestroyFn>(
+        Runtime::instance().acl_rt_symbol("aclDestroyAclOpExecutor"));
+        return destroy;
+    }
+    DestroyFn destroy_;
+    aclOpExecutor* executor_ = nullptr;
+};
+
 template <class Tuple>
 struct ValueTuple;
 
@@ -773,13 +816,16 @@ struct QueuedLaunch {
 template <class Held>
 inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
                            int64_t stream, void* workspace_ptr,
-                           uint64_t workspace_size, aclOpExecutor* executor,
+                           uint64_t workspace_size, PreparedExecutor& prepared,
                            Held& held) {
   if (!runtime.enqueue_enabled()) {
     return false;
   }
-  auto state = std::make_shared<QueuedLaunch<std::remove_reference_t<Held>>>(executor);
+  aclOpExecutor* executor = prepared.get();
+  auto state = std::make_shared<QueuedLaunch<std::remove_reference_t<Held>>>(nullptr);
+  state->pending_executor = prepared.release();
   state->held.emplace(std::move(held));
+
   // `api` is a literal in every caller, so the pointer is enough to capture and
   // costs nothing per call.
   auto call = [state, launch, workspace_ptr, workspace_size, executor, api,
@@ -830,6 +876,7 @@ inline bool enqueue_launch(Runtime& runtime, const char* api, LaunchFn launch,
       check_async_failure();
       throw;
     }
+    prepared.adopt(executor);
     return false;
   }
   check_async_failure();
@@ -894,6 +941,7 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
+  detail::PreparedExecutor prepared;
   // Bind this stream's Cube/Vector quota for the prepare call only.  The launch
   // is wrapped independently below: with TASK_QUEUE_ENABLE=0 the enqueue is
   // synchronous, so a single outer scope would bind twice.
@@ -911,6 +959,9 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
         get_workspace, args,
         std::make_index_sequence<std::tuple_size<Elements>::value>{},
         &workspace_size, &executor);
+    if (get_ret == 0) {
+      prepared.adopt(executor);
+    }
     if (get_ret != 0) {
       // Capture the primary error before the scope restores the thread, so a
       // cleanup message cannot replace it.
@@ -968,7 +1019,7 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
   auto held = detail::hold_args<Held>(
       args, std::make_index_sequence<std::tuple_size<Held>::value>{});
   if (detail::enqueue_launch(runtime, api, launch, stream, workspace_ptr,
-                             workspace_size, executor, held)) {
+                             workspace_size, prepared, held)) {
     return;
   }
 
@@ -982,7 +1033,7 @@ inline void exec(const char* api, const TensorMeta& workspace_meta,
                                " could not bind stream resources: " +
                                scope.reason());
     }
-    launch_ret = launch(workspace_ptr, workspace_size, executor,
+    launch_ret = launch(workspace_ptr, workspace_size, prepared.release(),
                         reinterpret_cast<void*>(stream));
     if (launch_ret != 0) {
       // Capture the primary error before the scope restores the thread.
